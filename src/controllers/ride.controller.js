@@ -117,7 +117,7 @@ export const requestRide = async (req, res) => {
     // Recherches précédentes jamais abouties : annulées pour ne pas les laisser traîner.
     const stale = await Ride.findAll({ where: { userId, status: 'searching' } });
     for (const r of stale) {
-      clearOffer(r.rideId);
+      endSearch(r.rideId);
       await r.update({ status: 'cancelled', cancelReason: 'Remplacée par une nouvelle demande' });
     }
 
@@ -144,9 +144,11 @@ export const requestRide = async (req, res) => {
       status: 'searching',
     });
 
-    // Le passager choisit lui-même son chauffeur (voir getAvailableChauffeurs
-    // + offerRideToChauffeur ci-dessous) — pas de dispatch automatique ici.
-    return res.status(201).json({ message: 'Course créée — choisissez votre chauffeur', data: ride });
+    // App actuelle (autoDispatch) : le serveur trouve le chauffeur le plus proche.
+    // Anciennes versions de l'app : le passager choisit lui-même dans la liste
+    // (getAvailableChauffeurs + offerRideToChauffeur ci-dessous).
+    if (req.body.autoDispatch) startDispatch(ride);
+    return res.status(201).json({ message: req.body.autoDispatch ? 'Course créée — recherche d\'un chauffeur' : 'Course créée — choisissez votre chauffeur', data: ride });
   } catch (error) {
     return res.status(500).json({ message: error.message });
   }
@@ -172,9 +174,116 @@ function clearOffer(rideId) {
   pendingOffers.delete(rideId);
 }
 
+/* ─── Attribution automatique (comme Uber / Bolt) ───────────────────────────
+ * Le serveur propose la course au chauffeur libre le plus proche (même gamme
+ * d'abord). S'il refuse ou ne répond pas sous OFFER_TIMEOUT_MS, elle passe au
+ * suivant. Quand tous ont été sollicités, on recommence un tour après
+ * DISPATCH_RETRY_MS ; sans chauffeur au bout de DISPATCH_MAX_MS, la course est
+ * annulée et le passager prévenu.
+ * État en mémoire : rideId -> { tried, startedAt, retry, busy }. Après un
+ * redémarrage du serveur, l'app du passager relance la recherche toute seule
+ * (POST /ride/:rideNumber/dispatch, appelé tant que la course est en recherche).
+ */
+const DISPATCH_RETRY_MS = 8_000;
+const DISPATCH_MAX_MS = 3 * 60 * 1000;
+const dispatches = new Map();
+
+function stopDispatch(rideId) {
+  const d = dispatches.get(rideId);
+  if (d?.retry) clearTimeout(d.retry);
+  dispatches.delete(rideId);
+}
+
+// Fin de recherche (acceptée, annulée, assignée à la main) : plus d'offre ni de tour suivant.
+function endSearch(rideId) {
+  clearOffer(rideId);
+  stopDispatch(rideId);
+}
+
+function startDispatch(ride) {
+  if (dispatches.has(ride.rideId)) return;
+  dispatches.set(ride.rideId, { tried: new Set(), startedAt: Date.now(), retry: null, busy: false });
+  dispatchNext(ride.rideId);
+}
+
+async function dispatchNext(rideId) {
+  const d = dispatches.get(rideId);
+  if (!d || d.busy) return;
+  d.busy = true;
+  if (d.retry) { clearTimeout(d.retry); d.retry = null; }
+  const again = () => { if (dispatches.get(rideId) === d) d.retry = setTimeout(() => dispatchNext(rideId), DISPATCH_RETRY_MS); };
+  try {
+    const ride = await Ride.findByPk(rideId);
+    if (!ride || ride.status !== 'searching') { stopDispatch(rideId); return; }
+    if (pendingOffers.has(rideId)) return; // une offre est déjà en attente de réponse
+
+    if (Date.now() - d.startedAt > DISPATCH_MAX_MS) {
+      stopDispatch(rideId);
+      const reason = 'Aucun chauffeur disponible pour le moment. Réessaie dans quelques minutes.';
+      const [count] = await Ride.update({ status: 'cancelled', cancelReason: reason }, { where: { rideId, status: 'searching' } });
+      if (count) {
+        const payload = { rideNumber: ride.rideNumber, status: 'cancelled', reason };
+        emitRideUpdate(ride.rideNumber, payload);
+        emitToUser(ride.userId, 'ride:status_updated', payload);
+        pushToUser(ride.userId, '🚖 Aucun chauffeur disponible', 'Nous n\'avons trouvé aucun chauffeur. Réessaie dans quelques minutes.', { rideNumber: ride.rideNumber }).catch(() => {});
+      }
+      return;
+    }
+
+    // Un chauffeur ne reçoit qu'une offre à la fois.
+    const offered = new Set([...pendingOffers.values()].map((s) => s.chauffeurId));
+    const online = await Chauffeur.findAll({ where: { status: 'active', isOnline: true, isAvailable: true } });
+    const hasPickup = ride.pickupLat && ride.pickupLng;
+    const ranked = online
+      .filter((c) => c.userId && !offered.has(c.chauffeurId))
+      .map((c) => ({
+        c,
+        sameTier: c.vehicleTier === ride.vehicleTier,
+        km: hasPickup && c.latitude && c.longitude
+          ? haversineKm(Number(ride.pickupLat), Number(ride.pickupLng), Number(c.latitude), Number(c.longitude))
+          : Infinity,
+      }))
+      .sort((a, b) => (a.sameTier !== b.sameTier ? (a.sameTier ? -1 : 1) : a.km - b.km));
+
+    const next = ranked.find((r) => !d.tried.has(r.c.chauffeurId));
+    if (!next) {
+      // Tout le monde a été sollicité (ou personne n'est en ligne) : nouveau tour dans un instant.
+      d.tried.clear();
+      emitRideUpdate(ride.rideNumber, { rideNumber: ride.rideNumber, status: 'searching', dispatch: 'waiting', online: ranked.length });
+      again();
+      return;
+    }
+
+    d.tried.add(next.c.chauffeurId);
+    await sendOfferToChauffeur(ride, next.c);
+    emitRideUpdate(ride.rideNumber, { rideNumber: ride.rideNumber, status: 'searching', dispatch: 'offering', online: ranked.length });
+    // App du chauffeur en arrière-plan : le push le réveille.
+    pushToUser(next.c.userId, '🚖 Nouvelle course', `${ride.pickupAddress} → ${ride.destinationAddress} · ${ride.estimatedFare} EC. Ouvre l'app pour accepter.`, { rideNumber: ride.rideNumber }).catch(() => {});
+  } catch (err) {
+    console.error('[ride dispatch] erreur:', err.message);
+    again();
+  } finally {
+    d.busy = false;
+  }
+}
+
+// ── Le passager (re)lance la recherche automatique — sans effet si elle tourne déjà ──
+export const ensureDispatch = async (req, res) => {
+  try {
+    const ride = await Ride.findOne({ where: { rideNumber: req.params.rideNumber, userId: req.user?.id } });
+    if (!ride) return res.status(404).json({ message: 'Course introuvable' });
+    if (ride.status === 'searching') startDispatch(ride);
+    return res.status(200).json({ data: { status: ride.status } });
+  } catch (error) {
+    return res.status(500).json({ message: error.message });
+  }
+};
+
 async function sendOfferToChauffeur(ride, chauffeur) {
   const timer = setTimeout(() => {
     pendingOffers.delete(ride.rideId);
+    // Recherche automatique : on passe au chauffeur suivant. Choix manuel : le passager est prévenu.
+    if (dispatches.has(ride.rideId)) { dispatchNext(ride.rideId); return; }
     emitRideUpdate(ride.rideNumber, { status: 'searching', reason: 'Le chauffeur n\'a pas répondu' });
   }, OFFER_TIMEOUT_MS);
 
@@ -256,7 +365,7 @@ export const offerRideToChauffeur = async (req, res) => {
     const chauffeur = await Chauffeur.findOne({ where: { chauffeurId, status: 'active', isOnline: true, isAvailable: true } });
     if (!chauffeur) return res.status(404).json({ message: 'Ce chauffeur n\'est plus disponible' });
 
-    clearOffer(ride.rideId);
+    endSearch(ride.rideId); // choix manuel : il remplace la recherche automatique
     await sendOfferToChauffeur(ride, chauffeur);
     // App du chauffeur en arrière-plan : le push le réveille.
     pushToUser(chauffeur.userId, '🚖 Nouvelle course', `${ride.pickupAddress} → ${ride.destinationAddress} · ${ride.estimatedFare} EC. Ouvre l'app pour accepter.`, { rideNumber: ride.rideNumber }).catch(() => {});
@@ -289,6 +398,7 @@ export const acceptRide = async (req, res) => {
       { chauffeurId: chauffeur.chauffeurId, status: 'accepted', pickupCode: genPickupCode() },
       { where: { rideId: ride.rideId, status: 'searching' } }
     );
+    stopDispatch(ride.rideId);
     if (!count) return res.status(409).json({ message: 'Cette course n\'est plus disponible' });
     await chauffeur.update({ isAvailable: false });
     await ride.reload();
@@ -315,7 +425,8 @@ export const declineRide = async (req, res) => {
     const state = pendingOffers.get(ride.rideId);
     if (state && state.chauffeurId === chauffeur.chauffeurId) {
       clearOffer(ride.rideId);
-      emitRideUpdate(ride.rideNumber, { status: 'searching', reason: 'Chauffeur indisponible' });
+      if (dispatches.has(ride.rideId)) dispatchNext(ride.rideId); // recherche automatique : chauffeur suivant
+      else emitRideUpdate(ride.rideNumber, { status: 'searching', reason: 'Chauffeur indisponible' });
     }
     return res.status(200).json({ message: 'Course refusée' });
   } catch (error) {
@@ -598,6 +709,13 @@ export const getUserRides = async (req, res) => {
     const limit = parseInt(pageSize, 10);
     const offset = (parseInt(page, 10) - 1) * limit;
 
+    // Recherches abandonnées (app fermée, serveur redémarré) : elles restaient
+    // affichées « Recherche… » pour toujours dans l'historique.
+    await Ride.update(
+      { status: 'cancelled', cancelReason: 'Aucun chauffeur trouvé' },
+      { where: { userId, status: 'searching', createdAt: { [Op.lt]: new Date(Date.now() - SEARCH_TTL_MS) } } }
+    );
+
     const { rows, count } = await Ride.findAndCountAll({
       where: { userId },
       order: [['createdAt', 'DESC']],
@@ -632,7 +750,7 @@ export const cancelRide = async (req, res) => {
       chauffeur = await Chauffeur.findByPk(ride.chauffeurId);
       if (chauffeur) await chauffeur.update({ isAvailable: true });
     }
-    clearOffer(ride.rideId);
+    endSearch(ride.rideId);
 
     await ride.update({ status: 'cancelled', cancelReason: req.body?.reason || 'Annulée par le passager' });
     emitRideUpdate(ride.rideNumber, { rideNumber: ride.rideNumber, status: 'cancelled', reason: ride.cancelReason });
@@ -741,6 +859,52 @@ export const getAllRidesAdmin = async (req, res) => {
   }
 };
 
+// ── Suivi en direct (admin-bim) : courses vivantes + chauffeurs en ligne ─────
+// Interrogé toutes les quelques secondes par l'onglet « Suivi en direct ».
+export const getLiveRidesAdmin = async (req, res) => {
+  try {
+    const [rows, online, tiers] = await Promise.all([
+      Ride.findAll({
+        where: {
+          [Op.or]: [
+            { status: LIVE },
+            { status: 'searching', createdAt: { [Op.gte]: new Date(Date.now() - SEARCH_TTL_MS) } },
+          ],
+        },
+        order: [['createdAt', 'DESC']],
+        include: [
+          { model: User, as: 'passenger', attributes: ['id', 'username', 'fullname', 'telephone'] },
+          { model: Chauffeur, as: 'chauffeur', attributes: CHAUFFEUR_PUBLIC, include: [{ model: User, as: 'user', attributes: ['id', 'username', 'telephone'] }] },
+        ],
+      }),
+      Chauffeur.findAll({
+        where: { status: 'active', isOnline: true },
+        attributes: CHAUFFEUR_PUBLIC.concat(['isAvailable', 'updatedAt']),
+        include: [{ model: User, as: 'user', attributes: ['id', 'username', 'telephone'] }],
+      }),
+      getTiers(),
+    ]);
+
+    const rides = rows.map((r) => {
+      const d = r.toJSON();
+      const tier = tiers[d.vehicleTier];
+      // Compteur en direct une fois la course démarrée (même calcul que l'app).
+      if (d.status === 'in_progress' && tier && Number(d.distanceKm) > 0.05) {
+        d.liveFare = parseFloat((tier.base + tier.perKm * Number(d.distanceKm)).toFixed(2));
+      }
+      if (d.status === 'searching') {
+        d.offeredToChauffeurId = pendingOffers.get(d.rideId)?.chauffeurId ?? null;
+        d.autoDispatch = dispatches.has(d.rideId);
+      }
+      return d;
+    });
+
+    return res.status(200).json({ data: { rides, chauffeurs: online, at: new Date().toISOString() } });
+  } catch (error) {
+    return res.status(500).json({ message: error.message });
+  }
+};
+
 // ── Assignation manuelle d'un chauffeur par un admin (dispatch) ──────────────
 // Utile quand le matching automatique ne trouve personne, ou pour prioriser
 // un chauffeur précis — l'admin appelle alors lui-même le chauffeur pour lui
@@ -764,7 +928,7 @@ export const adminAssignChauffeur = async (req, res) => {
       return res.status(400).json({ message: 'Ce chauffeur n\'est pas disponible actuellement' });
     }
 
-    clearOffer(ride.rideId);
+    endSearch(ride.rideId);
     await chauffeur.update({ isAvailable: false });
     await ride.update({ chauffeurId: chauffeur.chauffeurId, status: 'accepted', pickupCode: genPickupCode() });
 

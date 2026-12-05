@@ -16,10 +16,12 @@ import {
   getChauffeurActiveRide,
   getChauffeurPendingOffer,
   getAllRidesAdmin,
+  getLiveRidesAdmin,
   adminAssignChauffeur,
   getAvailableChauffeursAdmin,
   getAvailableChauffeurs,
   offerRideToChauffeur,
+  ensureDispatch,
 } from '../controllers/ride.controller.js';
 import authMiddleware from '../../middlewares/auth.middleware.js';
 import requireBimAdmin from '../../middlewares/requireBimAdmin.middleware.js';
@@ -37,9 +39,12 @@ router.get('/chauffeur/offer', authMiddleware, getChauffeurPendingOffer);
 // ── Le passager choisit lui-même son chauffeur ──
 router.get('/:rideNumber/chauffeurs', authMiddleware, getAvailableChauffeurs);
 router.post('/:rideNumber/offer/:chauffeurId', authMiddleware, offerRideToChauffeur);
+// ── Attribution automatique : (re)lance la recherche du chauffeur le plus proche ──
+router.post('/:rideNumber/dispatch', authMiddleware, ensureDispatch);
 
 // ── Admin (admin-bim) — rôle BIM uniquement ──
 router.get('/admin/all', authMiddleware, requireBimAdmin, getAllRidesAdmin);
+router.get('/admin/live', authMiddleware, requireBimAdmin, getLiveRidesAdmin);
 router.get('/admin/available-chauffeurs', authMiddleware, requireBimAdmin, getAvailableChauffeursAdmin);
 router.post('/admin/:rideNumber/assign', authMiddleware, requireBimAdmin, adminAssignChauffeur);
 router.get('/:rideNumber', authMiddleware, getRideByNumber);

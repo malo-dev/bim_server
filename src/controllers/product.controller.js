@@ -172,6 +172,18 @@ export const getProductById = async (req, res) => {
   }
 };
 
+// Devise appliquée quand le formulaire n'en envoie pas : l'EC (monnaie de
+// l'app), à défaut la première devise créée. Sans ça, la création échouait en
+// erreur 500 (« currencyId cannot be null ») dès que la devise était absente —
+// c'était toujours le cas depuis le formulaire « Catalogue BIM » de l'admin.
+async function defaultCurrencyId() {
+  const ec = await Currency.findOne({ where: { code: 'EC' } });
+  if (ec) return ec.currencyId;
+  const first = await Currency.findOne({ order: [['currencyId', 'ASC']] });
+  return first ? first.currencyId : null;
+}
+const NO_CURRENCY = "Aucune devise n'existe encore : créez-en une dans Paramètres › Devises, puis réessayez.";
+
 export const createProduct = async (req, res) => {
   try {
     const products = req.body; 
@@ -244,6 +256,19 @@ export const createProduct = async (req, res) => {
       return s;
     });
 
+    // Devise absente ou vide → devise par défaut ; devise inconnue → message clair (pas d'erreur 500).
+    if (sanitized.some((s) => !s.currencyId)) {
+      const fallback = await defaultCurrencyId();
+      if (!fallback) return res.status(400).json({ message: NO_CURRENCY });
+      for (const s of sanitized) if (!s.currencyId) s.currencyId = fallback;
+    }
+    const currencyIds = [...new Set(sanitized.map((s) => Number(s.currencyId)))];
+    if (currencyIds.some((id) => !Number.isInteger(id))) return res.status(400).json({ message: 'Devise invalide.' });
+    const knownCurrencies = await Currency.findAll({ where: { currencyId: currencyIds }, attributes: ['currencyId'] });
+    if (knownCurrencies.length !== currencyIds.length) {
+      return res.status(400).json({ message: "La devise choisie n'existe plus : rechargez la page et choisissez-en une autre." });
+    }
+
     // Creation en bulk
     const createdProducts = await Product.bulkCreate(sanitized, { validate: true });
 
@@ -301,6 +326,8 @@ export const updateProduct = async (req, res) => {
     }
     // Les colonnes `qty` et `price` sont NOT NULL en base : ne jamais envoyer null.
     if (sanitizedBody.qty === null) delete sanitizedBody.qty;
+    // Devise vide : on garde celle du produit (une devise vide provoquait une erreur 500).
+    if (sanitizedBody.currencyId === '' || sanitizedBody.currencyId === null || sanitizedBody.currencyId === 'null') delete sanitizedBody.currencyId;
     if (sanitizedBody.price === null) {
       sanitizedBody.priceOnRequest === true || sanitizedBody.priceOnRequest === 'true'
         ? (sanitizedBody.price = 0)
@@ -637,6 +664,12 @@ export const createBimProduct = async (req, res) => {
     const duplicate = await Product.findOne({ where: { name: fields.name, bimType: fields.bimType, companyId: fields.companyId ?? null } });
     if (duplicate) { removeUploaded(req.file); return res.status(409).json({ message: 'Un produit avec ce titre existe déjà dans cette catégorie.' }); }
 
+    // Le formulaire Catalogue BIM n'a pas de champ devise : devise par défaut.
+    if (!fields.currencyId) {
+      fields.currencyId = await defaultCurrencyId();
+      if (!fields.currencyId) { removeUploaded(req.file); return res.status(400).json({ message: NO_CURRENCY }); }
+    }
+
     let imageUrl = null;
     if (req.file) {
       await compressImageFile(req.file.path);
@@ -661,6 +694,8 @@ export const updateBimProduct = async (req, res) => {
 
     const { error, fields } = await readBimFields(req.body, { partial: true });
     if (error) { removeUploaded(req.file); return res.status(400).json({ message: error }); }
+    // Devise vide en modification : on garde celle du produit (jamais NULL en base).
+    if (fields.currencyId === null) delete fields.currencyId;
 
     if (req.file) {
       await compressImageFile(req.file.path);
