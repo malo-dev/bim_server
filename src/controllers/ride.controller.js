@@ -135,6 +135,7 @@ export const estimateRide = async (req, res) => {
       label: t.label,
       seats: t.seats,
       etaMin: t.etaMin,
+      // Prix pour UNE personne ; le total = prix × nombre de passagers.
       price: parseFloat((t.base + t.perKm * distanceKm).toFixed(2)),
     }));
 
@@ -180,7 +181,8 @@ export const requestRide = async (req, res) => {
     const distanceKm = trip.km;
     const durationMin = trip.min;
     const passengers = passengerCount(req.body.passengers, tierInfo.seats);
-    const estimatedFare = parseFloat((tierInfo.base + tierInfo.perKm * distanceKm).toFixed(2));
+    // Tarif par personne (prise en charge + prix/km), multiplié par le nombre de passagers.
+    const estimatedFare = parseFloat(((tierInfo.base + tierInfo.perKm * distanceKm) * passengers).toFixed(2));
 
     const rideNumber = `RIDE-${Date.now()}-${userId}`;
 
@@ -682,6 +684,7 @@ async function completeRideInternal(ride) {
     let billedKm = trackedKm;
     const base = tier ? Number(tier.base) : 0;
     const perKm = tier ? Number(tier.perKm) : 0;
+    const people = Math.max(1, Number(ride.passengers) || 1);
     const hasEnd = chauffeur?.latitude && chauffeur?.longitude;
     if (hasEnd && ride.pickupLat && ride.pickupLng) {
       const straight = haversineKm(Number(ride.pickupLat), Number(ride.pickupLng), Number(chauffeur.latitude), Number(chauffeur.longitude));
@@ -689,11 +692,11 @@ async function completeRideInternal(ride) {
     }
     if (hasEnd && perKm > 0 && ride.destinationLat && ride.destinationLng) {
       const toDest = haversineKm(Number(chauffeur.latitude), Number(chauffeur.longitude), Number(ride.destinationLat), Number(ride.destinationLng));
-      const plannedKm = (parseFloat(ride.estimatedFare) - base) / perKm;
+      const plannedKm = (parseFloat(ride.estimatedFare) / people - base) / perKm;
       if (toDest <= 0.4 && plannedKm > 0 && billedKm < plannedKm * 0.85) billedKm = plannedKm;
     }
     const fare = (tier && billedKm > 0.05)
-      ? parseFloat((base + perKm * billedKm).toFixed(2))
+      ? parseFloat(((base + perKm * billedKm) * people).toFixed(2))
       : parseFloat(ride.estimatedFare);
     let paymentStatus = 'pending';
 
@@ -965,7 +968,7 @@ export const getLiveRidesAdmin = async (req, res) => {
       const tier = tiers[d.vehicleTier];
       // Compteur en direct une fois la course démarrée (même calcul que l'app).
       if (d.status === 'in_progress' && tier && Number(d.distanceKm) > 0.05) {
-        d.liveFare = parseFloat((tier.base + tier.perKm * Number(d.distanceKm)).toFixed(2));
+        d.liveFare = parseFloat(((Number(tier.base) + Number(tier.perKm) * Number(d.distanceKm)) * Math.max(1, Number(d.passengers) || 1)).toFixed(2));
       }
       if (d.status === 'searching') {
         d.offeredToChauffeurId = pendingOffers.get(d.rideId)?.chauffeurId ?? null;

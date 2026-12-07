@@ -256,7 +256,7 @@ export const updateLocation = async (req, res) => {
         const newDistanceKm = parseFloat(activeRide.distanceKm || 0) + segmentKm;
         const tier = await RideTier.findByPk(activeRide.vehicleTier);
         const liveFare = tier
-          ? parseFloat((Number(tier.base) + Number(tier.perKm) * newDistanceKm).toFixed(2))
+          ? parseFloat(((Number(tier.base) + Number(tier.perKm) * newDistanceKm) * Math.max(1, Number(activeRide.passengers) || 1)).toFixed(2))
           : activeRide.estimatedFare;
 
         await activeRide.update({ distanceKm: parseFloat(newDistanceKm.toFixed(3)) });
