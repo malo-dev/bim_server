@@ -53,4 +53,21 @@ const Ride = sequelize.define('Ride', {
   timestamps: true,
 });
 
+/* Nombre de passagers : colonne ajoutée après coup. L'attribut n'est branché
+ * sur le modèle qu'une fois la colonne confirmée en base — sinon toutes les
+ * requêtes sur les courses échoueraient (colonne inconnue). */
+export async function ensureRidePassengers() {
+  if (Ride.rawAttributes.passengers) return true;
+  const qi = sequelize.getQueryInterface();
+  let cols = await qi.describeTable('rides');
+  if (!cols.passengers) {
+    try { await sequelize.query('ALTER TABLE rides ADD COLUMN passengers INT NULL'); } catch { /* ajoutée entre-temps */ }
+    cols = await qi.describeTable('rides');
+  }
+  if (!cols.passengers) return false;
+  Ride.rawAttributes.passengers = { type: DataTypes.INTEGER, allowNull: true };
+  Ride.refreshAttributes();
+  return true;
+}
+
 export default Ride;

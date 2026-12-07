@@ -3,6 +3,7 @@ import app from '../app.js';
 import { AccessCode } from './models/index.js';
 import sequelize from './config/database.js';
 import { initSocket } from './services/socket.service.js';
+import { ensureRidePassengers } from './models/ride.model.js';
 
 // eslint-disable-next-line no-undef
 const PORT = process.env.PORT || 8083;
@@ -17,6 +18,11 @@ sequelize.query('SET FOREIGN_KEY_CHECKS=0')
   .then(() => sequelize.query('SET FOREIGN_KEY_CHECKS=1'))
   .then(async () => {
     console.log('✅ Base de données connectée');
+
+    try {
+      const ok = await ensureRidePassengers();
+      console.log(ok ? '✅ rides.passengers prêt' : '⚠️ rides.passengers indisponible');
+    } catch (e) { console.warn('⚠️ rides.passengers :', e.message); }
 
     // Patch colonnes FK nullable (ne change rien si déjà NULL-able)
     try {

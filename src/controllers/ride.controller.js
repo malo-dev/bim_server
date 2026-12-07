@@ -1,5 +1,6 @@
 import { Ride, Chauffeur, User, Transaction, RideTier } from '../models/index.js';
 import { Op } from 'sequelize';
+import axios from 'axios';
 import sequelize from '../config/database.js';
 import { getIO, emitToUser } from '../services/socket.service.js';
 import { pushToUser } from '../services/pushNotification.service.js';
@@ -65,6 +66,55 @@ function computeDistance({ pickupAddress, destinationAddress, pickupLat, pickupL
   return stableDistanceKm(pickupAddress || '', destinationAddress || '');
 }
 
+/* Distance par la route (Google Directions) : c'est elle qui sert à
+ * l'estimation, pas le vol d'oiseau qui sous-estime toujours le trajet.
+ * Si Google ne répond pas, on se rabat sur le vol d'oiseau majoré. Le prix
+ * final, lui, reste calculé sur les kilomètres réellement parcourus. */
+const ROAD_FACTOR = 1.3;
+const roadCache = new Map();
+async function googleRoad(pLat, pLng, dLat, dLng) {
+  // eslint-disable-next-line no-undef
+  const key = process.env.GOOGLE_MAPS_SERVER_KEY || process.env.GOOGLE_MAPS_JS_API_KEY;
+  if (!key) return null;
+  const ck = [pLat, pLng, dLat, dLng].map((n) => Number(n).toFixed(4)).join(',');
+  const hit = roadCache.get(ck);
+  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.v;
+  try {
+    const resp = await axios.get('https://maps.googleapis.com/maps/api/directions/json', {
+      params: { origin: `${pLat},${pLng}`, destination: `${dLat},${dLng}`, mode: 'driving', key },
+      timeout: 4000,
+    });
+    const leg = resp.data?.status === 'OK' ? resp.data.routes?.[0]?.legs?.[0] : null;
+    if (!leg?.distance?.value) return null;
+    const v = { km: leg.distance.value / 1000, min: Math.max(1, Math.round((leg.duration?.value || 0) / 60)) };
+    if (roadCache.size > 500) roadCache.clear();
+    roadCache.set(ck, { at: Date.now(), v });
+    return v;
+  } catch { return null; }
+}
+
+async function tripDistance(body) {
+  const { pickupLat, pickupLng, destinationLat, destinationLng } = body;
+  if (pickupLat && pickupLng && destinationLat && destinationLng) {
+    const straight = haversineKm(Number(pickupLat), Number(pickupLng), Number(destinationLat), Number(destinationLng));
+    const road = await googleRoad(pickupLat, pickupLng, destinationLat, destinationLng);
+    // Une route ne peut pas être plus courte que la ligne droite.
+    if (road && road.km >= straight * 0.95) return { km: road.km, min: Math.max(3, road.min), approx: false };
+    const km = straight * ROAD_FACTOR;
+    return { km, min: Math.max(3, Math.round(km * 2.4)), approx: true };
+  }
+  const km = computeDistance(body);
+  return { km, min: Math.max(3, Math.round(km * 2.4)), approx: true };
+}
+
+// Nombre de passagers demandé, borné au nombre de places de la gamme.
+function passengerCount(raw, seats) {
+  const n = parseInt(raw, 10);
+  const max = Math.max(1, Number(seats) || 4);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.min(n, max);
+}
+
 const genPickupCode = () => String(Math.floor(1000 + Math.random() * 9000));
 
 // ── Estimation des tarifs par gamme ─────────────────────────────────────────
@@ -75,8 +125,9 @@ export const estimateRide = async (req, res) => {
       return res.status(400).json({ message: 'pickupAddress et destinationAddress requis' });
     }
 
-    const distanceKm = computeDistance(req.body);
-    const durationMin = Math.max(3, Math.round(distanceKm * 2.4));
+    const trip = await tripDistance(req.body);
+    const distanceKm = trip.km;
+    const durationMin = trip.min;
 
     const TIERS = await getTiers();
     const tiers = Object.entries(TIERS).map(([key, t]) => ({
@@ -88,7 +139,7 @@ export const estimateRide = async (req, res) => {
     }));
 
     return res.status(200).json({
-      data: { distanceKm: parseFloat(distanceKm.toFixed(2)), durationMin, tiers },
+      data: { distanceKm: parseFloat(distanceKm.toFixed(2)), durationMin, approx: trip.approx, tiers },
     });
   } catch (error) {
     return res.status(500).json({ message: error.message });
@@ -125,8 +176,10 @@ export const requestRide = async (req, res) => {
     const tierKey = TIERS[vehicleTier] ? vehicleTier : Object.keys(TIERS)[0];
     const tierInfo = TIERS[tierKey];
     if (!tierInfo) return res.status(503).json({ message: 'Aucune gamme de véhicule disponible pour le moment.' });
-    const distanceKm = computeDistance(req.body);
-    const durationMin = Math.max(3, Math.round(distanceKm * 2.4));
+    const trip = await tripDistance(req.body);
+    const distanceKm = trip.km;
+    const durationMin = trip.min;
+    const passengers = passengerCount(req.body.passengers, tierInfo.seats);
     const estimatedFare = parseFloat((tierInfo.base + tierInfo.perKm * distanceKm).toFixed(2));
 
     const rideNumber = `RIDE-${Date.now()}-${userId}`;
@@ -142,6 +195,7 @@ export const requestRide = async (req, res) => {
       estimatedFare,
       paymentMethod: paymentMethod || 'wallet',
       status: 'searching',
+      ...(Ride.rawAttributes.passengers ? { passengers } : {}),
     });
 
     // App actuelle (autoDispatch) : le serveur trouve le chauffeur le plus proche.
@@ -236,6 +290,8 @@ async function dispatchNext(rideId) {
     const hasPickup = ride.pickupLat && ride.pickupLng;
     const ranked = online
       .filter((c) => c.userId && !offered.has(c.chauffeurId))
+      // Assez de places pour tous les passagers annoncés.
+      .filter((c) => Number(c.seats || 4) >= Number(ride.passengers || 1))
       .map((c) => ({
         c,
         sameTier: c.vehicleTier === ride.vehicleTier,
@@ -297,6 +353,7 @@ async function sendOfferToChauffeur(ride, chauffeur) {
     durationMin: ride.durationMin,
     estimatedFare: ride.estimatedFare,
     vehicleTier: ride.vehicleTier,
+    passengers: ride.passengers || 1,
     expiresInSec: OFFER_TIMEOUT_MS / 1000,
   });
 }
@@ -617,8 +674,26 @@ async function completeRideInternal(ride) {
     // indisponible), où l'estimation de départ reste la meilleure base.
     const tier = await RideTier.findByPk(ride.vehicleTier, { transaction: t });
     const trackedKm = parseFloat(ride.distanceKm || 0);
-    const fare = (tier && trackedKm > 0.05)
-      ? parseFloat((Number(tier.base) + Number(tier.perKm) * trackedKm).toFixed(2))
+    // Garde-fous quand le GPS du chauffeur a eu des trous (app en arrière-plan,
+    // réseau coupé) et que le compteur est resté en dessous du trajet réel :
+    //  1. on ne peut pas avoir roulé moins que la ligne droite départ → position finale ;
+    //  2. arrivé à la destination prévue avec un compteur nettement trop bas,
+    //     on retient la distance prévue par la route (celle de l'estimation).
+    let billedKm = trackedKm;
+    const base = tier ? Number(tier.base) : 0;
+    const perKm = tier ? Number(tier.perKm) : 0;
+    const hasEnd = chauffeur?.latitude && chauffeur?.longitude;
+    if (hasEnd && ride.pickupLat && ride.pickupLng) {
+      const straight = haversineKm(Number(ride.pickupLat), Number(ride.pickupLng), Number(chauffeur.latitude), Number(chauffeur.longitude));
+      if (straight < 200) billedKm = Math.max(billedKm, straight);
+    }
+    if (hasEnd && perKm > 0 && ride.destinationLat && ride.destinationLng) {
+      const toDest = haversineKm(Number(chauffeur.latitude), Number(chauffeur.longitude), Number(ride.destinationLat), Number(ride.destinationLng));
+      const plannedKm = (parseFloat(ride.estimatedFare) - base) / perKm;
+      if (toDest <= 0.4 && plannedKm > 0 && billedKm < plannedKm * 0.85) billedKm = plannedKm;
+    }
+    const fare = (tier && billedKm > 0.05)
+      ? parseFloat((base + perKm * billedKm).toFixed(2))
       : parseFloat(ride.estimatedFare);
     let paymentStatus = 'pending';
 
@@ -642,7 +717,7 @@ async function completeRideInternal(ride) {
       }, { transaction: t });
     }
 
-    await ride.update({ status: 'completed', finalFare: fare, paymentStatus }, { transaction: t });
+    await ride.update({ status: 'completed', finalFare: fare, paymentStatus, ...(billedKm > 0.05 ? { distanceKm: parseFloat(billedKm.toFixed(2)) } : {}) }, { transaction: t });
     await t.commit();
     return { fare, paymentStatus };
   } catch (err) {
