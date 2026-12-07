@@ -147,6 +147,10 @@ export const renderTransportMap = (req, res) => {
       background:#fff;box-shadow:0 2px 10px rgba(15,23,42,.28);display:none;align-items:center;justify-content:center;padding:0}
     body.dark #recenter{background:#1A2540}
     #recenter svg{width:22px;height:22px;fill:none;stroke:#0062FF;stroke-width:2.2;stroke-linecap:round}
+    .tag{position:absolute;transform:translate(-50%,-100%);background:#fff;color:#0F172A;font:600 12px/1 -apple-system,Roboto,'Segoe UI',sans-serif;
+      padding:6px 10px;border-radius:999px;box-shadow:0 2px 8px rgba(15,23,42,.3);white-space:nowrap;pointer-events:none;max-width:180px;overflow:hidden;text-overflow:ellipsis}
+    body.dark .tag{background:#1A2540;color:#EAF0FF}
+    .tag.car{background:#0062FF;color:#fff}
   </style>
 </head>
 <body>
@@ -162,7 +166,7 @@ export const renderTransportMap = (req, res) => {
 
     var map, pickupMarker, destMarker, carMarker, routeLine, dirService;
     var dirDenied = false, reqSeq = 0;
-    var S = { pickup: null, dest: null, car: null, status: '', padTop: 50, padBottom: 50 };
+    var S = { pickup: null, dest: null, car: null, status: '', padTop: 50, padBottom: 50, pickupLabel: '', destLabel: '', carLabel: '' };
     var userMoved = false, heading = 0, carAnim = null;
     var lastRoute = { key: '', at: 0, from: null };
     var lastFit = { key: '', car: null, span: 0 };
@@ -319,6 +323,40 @@ export const renderTransportMap = (req, res) => {
       lastFit = { key: leg ? leg.key : 'free', car: S.car, span: spread };
     }
 
+    // Étiquettes (nom du client, du chauffeur…) accrochées aux points de la carte.
+    var tags = {};
+    function setTag(key, pos, text, dy) {
+      var t = tags[key];
+      text = text ? String(text).slice(0, 32) : '';
+      if (!pos || !text || !google.maps.OverlayView) { if (t && t.getMap()) t.setMap(null); return; }
+      if (!t) {
+        t = tags[key] = new google.maps.OverlayView();
+        t.onAdd = function () {
+          var d = document.createElement('div');
+          d.className = 'tag' + (key === 'car' ? ' car' : '');
+          this.div = d;
+          this.getPanes().floatPane.appendChild(d);
+        };
+        t.draw = function () {
+          var pr = this.getProjection();
+          if (!this.div || !pr || !this.pos) return;
+          var p = pr.fromLatLngToDivPixel(new google.maps.LatLng(this.pos.lat, this.pos.lng));
+          if (!p) return;
+          this.div.textContent = this.text;
+          this.div.style.left = p.x + 'px';
+          this.div.style.top = (p.y - this.dy) + 'px';
+        };
+        t.onRemove = function () { if (this.div && this.div.parentNode) this.div.parentNode.removeChild(this.div); this.div = null; };
+      }
+      t.pos = pos; t.text = text; t.dy = dy;
+      if (t.getMap() !== map) t.setMap(map); else t.draw();
+    }
+    function syncCarTag() {
+      if (!carMarker || !S.carLabel) { setTag('car', null); return; }
+      var p = carMarker.getPosition();
+      setTag('car', { lat: p.lat(), lng: p.lng() }, S.carLabel, 24);
+    }
+
     function moveCar(to) {
       if (!carMarker) {
         carMarker = new google.maps.Marker({ position: to, map: map, icon: carIcon(), zIndex: 999 });
@@ -335,6 +373,7 @@ export const renderTransportMap = (req, res) => {
       carAnim = setInterval(function () {
         i++;
         carMarker.setPosition({ lat: from.lat + (to.lat - from.lat) * (i / steps), lng: from.lng + (to.lng - from.lng) * (i / steps) });
+        syncCarTag();
         if (i >= steps) { clearInterval(carAnim); carAnim = null; }
       }, 33);
     }
@@ -357,6 +396,10 @@ export const renderTransportMap = (req, res) => {
 
       if (S.car) moveCar(S.car);
       else if (carMarker) { carMarker.setMap(null); carMarker = null; }
+
+      setTag('pickup', showPickup ? S.pickup : null, S.pickupLabel, 18);
+      setTag('dest', S.dest, S.destLabel, 16);
+      syncCarTag();
 
       var leg = currentLeg();
       drawRoute(leg);
@@ -384,6 +427,9 @@ export const renderTransportMap = (req, res) => {
       if ('dest' in next) S.dest = clean(next.dest);
       if ('car' in next) S.car = clean(next.car);
       if (typeof next.status === 'string') S.status = next.status;
+      if ('pickupLabel' in next) S.pickupLabel = next.pickupLabel || '';
+      if ('destLabel' in next) S.destLabel = next.destLabel || '';
+      if ('carLabel' in next) S.carLabel = next.carLabel || '';
       if (typeof next.padTop === 'number') S.padTop = next.padTop;
       if (typeof next.padBottom === 'number') S.padBottom = next.padBottom;
       render();

@@ -11,6 +11,7 @@ import {
   resetLinkConfirm,
   resetStatus,
   getAllUsers,
+  searchMembers,
   desactivateUser,
   updateUser,
   getUserById,
@@ -72,6 +73,7 @@ router.post('/resetPwd', resetPassword);
 // destinataire d'un transfert dans l'app mobile (tout utilisateur connecté,
 // pas seulement le staff) — volontairement non restreinte au rôle BIM.
 router.get('/users', authMiddleware, getAllUsers);
+router.get('/members/search', authMiddleware, searchMembers);
 // Routes spécifiques avant /:id pour éviter les conflits de pattern
 router.get('/users/balance-stats', authMiddleware, requireBimAdmin, getUsersBalanceStats);
 router.get('/users/:id', authMiddleware, getUserById);

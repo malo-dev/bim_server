@@ -999,6 +999,52 @@ const getAllUsers = async (req, res) => {
     });
   }
 };
+// Recherche d'un destinataire (transfert) pour un membre ordinaire.
+// Ne renvoie QUE l'id, le nom et le numéro de compte BIMNEXT : jamais
+// l'e-mail, le téléphone ou le solde. La recherche porte sur le nom et le
+// numéro de compte uniquement (pas de recherche par téléphone/e-mail).
+const publicMemberName = (u) => {
+  const clean = (v) => {
+    const t = String(v || '').trim();
+    if (!t || t.startsWith('quick_') || t.includes('@')) return null;
+    if (/^[+\d\s().-]{6,}$/.test(t)) return null; // ressemble à un numéro
+    return t;
+  };
+  return clean(u.fullname) || clean(u.username);
+};
+
+export const searchMembers = async (req, res) => {
+  try {
+    const raw = String(req.query.q ?? req.query.search ?? '').trim();
+    if (raw.length < 2) return res.status(200).json({ data: [] });
+    const q = `%${raw.replace(/[\\%_]/g, (c) => '\\' + c)}%`;
+    const meId = req.user?.id ?? req.user?.userId ?? null;
+
+    const where = {
+      email: { [Op.ne]: 'bimbank@bimreseau.com' },
+      [Op.or]: [
+        { fullname: { [Op.like]: q } },
+        { [Op.and]: [{ username: { [Op.like]: q } }, { username: { [Op.notLike]: 'quick\\_%' } }] },
+        { accountNumber: { [Op.like]: q } },
+      ],
+    };
+    if (meId) where.id = { [Op.ne]: meId };
+
+    const users = await User.findAll({
+      where,
+      attributes: ['id', 'username', 'fullname', 'accountNumber'],
+      order: [['fullname', 'ASC'], ['username', 'ASC']],
+      limit: 8,
+    });
+
+    return res.status(200).json({
+      data: users.map((u) => ({ id: u.id, name: publicMemberName(u), accountNumber: u.accountNumber || null })),
+    });
+  } catch (error) {
+    return res.status(500).json({ message: 'Server error', error: error.message });
+  }
+};
+
 // Même logique que la vérification d'abonnement dans createTransfert
 // (transaction.controller.js) — exposée ici pour que le mobile puisse
 // prévenir l'utilisateur AVANT qu'il ne tente un transfert, au lieu de le
