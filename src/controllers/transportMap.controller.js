@@ -147,6 +147,14 @@ export const renderTransportMap = (req, res) => {
       background:#fff;box-shadow:0 2px 10px rgba(15,23,42,.28);display:none;align-items:center;justify-content:center;padding:0}
     body.dark #recenter{background:#1A2540}
     #recenter svg{width:22px;height:22px;fill:none;stroke:#0062FF;stroke-width:2.2;stroke-linecap:round}
+    #tools{position:absolute;left:12px;bottom:62px;display:flex;flex-direction:column;gap:8px;z-index:5}
+    #tools button{height:40px;padding:0 14px;border-radius:20px;border:0;background:#fff;color:#0F172A;
+      font:600 13px/1 -apple-system,Roboto,'Segoe UI',sans-serif;box-shadow:0 2px 10px rgba(15,23,42,.28)}
+    #tools button.on{background:#0062FF;color:#fff}
+    body.dark #tools button{background:#1A2540;color:#EAF0FF}
+    body.dark #tools button.on{background:#0062FF;color:#fff}
+    #toast{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(15,23,42,.88);color:#fff;
+      font:500 13px/1.3 -apple-system,Roboto,'Segoe UI',sans-serif;padding:10px 14px;border-radius:12px;display:none;z-index:6;max-width:76%;text-align:center}
     .tag{position:absolute;transform:translate(-50%,-100%);background:#fff;color:#0F172A;font:600 12px/1 -apple-system,Roboto,'Segoe UI',sans-serif;
       padding:6px 10px;border-radius:999px;box-shadow:0 2px 8px rgba(15,23,42,.3);white-space:nowrap;pointer-events:none;max-width:180px;overflow:hidden;text-overflow:ellipsis}
     body.dark .tag{background:#1A2540;color:#EAF0FF}
@@ -155,6 +163,11 @@ export const renderTransportMap = (req, res) => {
 </head>
 <body>
   <div id="map"></div>
+  <div id="tools">
+    <button id="sv" aria-label="Vue 360 degrés du lieu">Vue 360°</button>
+    <button id="sat" aria-label="Vue satellite">Satellite</button>
+  </div>
+  <div id="toast"></div>
   <button id="recenter" aria-label="Recentrer la carte">
     <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="1.6" fill="#0062FF"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
   </button>
@@ -178,8 +191,7 @@ export const renderTransportMap = (req, res) => {
       { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#ffffff' }] },
       { featureType: 'road', elementType: 'geometry.stroke', stylers: [{ color: '#e2e8f0' }] },
       { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#dbeafe' }] },
-      { featureType: 'poi', stylers: [{ visibility: 'off' }] },
-      { featureType: 'transit', stylers: [{ visibility: 'off' }] }
+      { featureType: 'poi', elementType: 'labels.text.fill', stylers: [{ color: '#334155' }] }
     ];
     var DARK_STYLE = [
       { elementType: 'geometry', stylers: [{ color: '#0f1a2e' }] },
@@ -188,8 +200,7 @@ export const renderTransportMap = (req, res) => {
       { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#22304f' }] },
       { featureType: 'road', elementType: 'geometry.stroke', stylers: [{ color: '#16213a' }] },
       { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#081023' }] },
-      { featureType: 'poi', stylers: [{ visibility: 'off' }] },
-      { featureType: 'transit', stylers: [{ visibility: 'off' }] }
+      { featureType: 'poi', elementType: 'labels.text.fill', stylers: [{ color: '#d5e0f5' }] }
     ];
 
     function post(type, payload) {
@@ -410,6 +421,8 @@ export const renderTransportMap = (req, res) => {
 
       var btn = document.getElementById('recenter');
       btn.style.bottom = (S.padBottom + 12) + 'px';
+      var tools = document.getElementById('tools');
+      if (tools && tools.style) tools.style.bottom = (S.padBottom + 12) + 'px';
       btn.style.display = userMoved ? 'flex' : 'none';
     }
 
@@ -437,6 +450,51 @@ export const renderTransportMap = (req, res) => {
     // Compatibilité (anciennes versions de l'app, suivi des livraisons).
     window.updateChauffeurPosition = function (lat, lng) { window.setRideState({ car: { lat: lat, lng: lng } }); };
 
+    // Vue 360° (Street View) du lieu et vue satellite : pour reconnaître l'endroit.
+    var toastTimer = null;
+    function toast(text) {
+      var el = document.getElementById('toast');
+      if (!el || !el.style) return;
+      el.textContent = text; el.style.display = 'block';
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(function () { el.style.display = 'none'; }, 2600);
+    }
+    function setupTools() {
+      var sv = document.getElementById('sv'), sat = document.getElementById('sat');
+      if (!sv || !sat || !sv.addEventListener) return;
+      var satOn = false;
+      sat.addEventListener('click', function () {
+        satOn = !satOn;
+        map.setMapTypeId(satOn ? 'hybrid' : 'roadmap');
+        sat.className = satOn ? 'on' : '';
+      });
+      if (!google.maps.StreetViewService || !map.getStreetView) { sv.style.display = 'none'; return; }
+      var service = new google.maps.StreetViewService();
+      var pano = map.getStreetView();
+      pano.setOptions({ addressControl: true, enableCloseButton: false, fullscreenControl: false, motionTracking: false, zoomControl: false });
+      pano.addListener('visible_changed', function () {
+        var on = pano.getVisible();
+        sv.className = on ? 'on' : '';
+        sv.textContent = on ? 'Fermer 360°' : 'Vue 360°';
+        sat.style.display = on ? 'none' : '';
+      });
+      sv.addEventListener('click', function () {
+        if (pano.getVisible()) { pano.setVisible(false); return; }
+        // Carte déplacée à la main : on regarde là où elle est centrée ; sinon la
+        // destination (ou, à défaut, le point de prise en charge).
+        var c = map.getCenter();
+        var target = userMoved && c ? { lat: c.lat(), lng: c.lng() } : (S.dest || S.pickup || (c ? { lat: c.lat(), lng: c.lng() } : null));
+        if (!target) return;
+        service.getPanorama({ location: target, radius: 200 }, function (data, status) {
+          if (status === 'OK' && data && data.location) {
+            pano.setPano(data.location.pano);
+            pano.setPov({ heading: 0, pitch: 0 });
+            pano.setVisible(true);
+          } else toast('Vue 360° non disponible à cet endroit. Essaie la vue Satellite.');
+        });
+      });
+    }
+
     function initMap() {
       if (!S.pickup) S.pickup = pt(QS.get('pickupLat'), QS.get('pickupLng'));
       if (!S.dest) S.dest = pt(QS.get('destLat'), QS.get('destLng'));
@@ -455,6 +513,7 @@ export const renderTransportMap = (req, res) => {
         userMoved = false; this.style.display = 'none'; fit(currentLeg());
       });
 
+      setupTools();
       render();
       renderFleet();
       post('ready', {});

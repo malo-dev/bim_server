@@ -221,7 +221,9 @@ function emitRideUpdate(rideNumber, payload) {
  * pas sous OFFER_TIMEOUT_MS ou refuse, la course redevient "searching" et le
  * passager peut en choisir un autre dans la liste — pas de cycle automatique.
  */
-const OFFER_TIMEOUT_MS = 15_000;
+// 30 s : laisse au chauffeur le temps d'ouvrir l'app depuis la notification
+// quand elle était fermée ou que son réseau revient tout juste.
+const OFFER_TIMEOUT_MS = 30_000;
 export const pendingOffers = new Map();
 
 function clearOffer(rideId) {
@@ -316,7 +318,7 @@ async function dispatchNext(rideId) {
     await sendOfferToChauffeur(ride, next.c);
     emitRideUpdate(ride.rideNumber, { rideNumber: ride.rideNumber, status: 'searching', dispatch: 'offering', online: ranked.length });
     // App du chauffeur en arrière-plan : le push le réveille.
-    pushToUser(next.c.userId, '🚖 Nouvelle course', `${ride.pickupAddress} → ${ride.destinationAddress} · ${ride.estimatedFare} EC. Ouvre l'app pour accepter.`, { rideNumber: ride.rideNumber }).catch(() => {});
+    pushToUser(next.c.userId, '🚖 Nouvelle course', `${ride.pickupAddress} → ${ride.destinationAddress} · ${ride.estimatedFare} EC. Ouvre l'app pour accepter.`, { rideNumber: ride.rideNumber, type: 'ride_offer' }).catch(() => {});
   } catch (err) {
     console.error('[ride dispatch] erreur:', err.message);
     again();
@@ -427,7 +429,7 @@ export const offerRideToChauffeur = async (req, res) => {
     endSearch(ride.rideId); // choix manuel : il remplace la recherche automatique
     await sendOfferToChauffeur(ride, chauffeur);
     // App du chauffeur en arrière-plan : le push le réveille.
-    pushToUser(chauffeur.userId, '🚖 Nouvelle course', `${ride.pickupAddress} → ${ride.destinationAddress} · ${ride.estimatedFare} EC. Ouvre l'app pour accepter.`, { rideNumber: ride.rideNumber }).catch(() => {});
+    pushToUser(chauffeur.userId, '🚖 Nouvelle course', `${ride.pickupAddress} → ${ride.destinationAddress} · ${ride.estimatedFare} EC. Ouvre l'app pour accepter.`, { rideNumber: ride.rideNumber, type: 'ride_offer' }).catch(() => {});
 
     return res.status(200).json({ message: 'Offre envoyée au chauffeur', expiresInSec: OFFER_TIMEOUT_MS / 1000 });
   } catch (error) {
@@ -632,6 +634,7 @@ export const getChauffeurPendingOffer = async (req, res) => {
           durationMin: ride.durationMin,
           estimatedFare: ride.estimatedFare,
           vehicleTier: ride.vehicleTier,
+          passengers: ride.passengers || 1,
           expiresInSec: left,
         },
       });
