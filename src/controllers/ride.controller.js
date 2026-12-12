@@ -1,6 +1,6 @@
 import { Ride, Chauffeur, User, Transaction, RideTier } from '../models/index.js';
 import { Op } from 'sequelize';
-import axios from 'axios';
+import { roadRoute } from '../services/roadRoute.service.js';
 import sequelize from '../config/database.js';
 import { getIO, emitToUser } from '../services/socket.service.js';
 import { pushToUser } from '../services/pushNotification.service.js';
@@ -71,33 +71,11 @@ function computeDistance({ pickupAddress, destinationAddress, pickupLat, pickupL
  * Si Google ne répond pas, on se rabat sur le vol d'oiseau majoré. Le prix
  * final, lui, reste calculé sur les kilomètres réellement parcourus. */
 const ROAD_FACTOR = 1.3;
-const roadCache = new Map();
-async function googleRoad(pLat, pLng, dLat, dLng) {
-  // eslint-disable-next-line no-undef
-  const key = process.env.GOOGLE_MAPS_SERVER_KEY || process.env.GOOGLE_MAPS_JS_API_KEY;
-  if (!key) return null;
-  const ck = [pLat, pLng, dLat, dLng].map((n) => Number(n).toFixed(4)).join(',');
-  const hit = roadCache.get(ck);
-  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.v;
-  try {
-    const resp = await axios.get('https://maps.googleapis.com/maps/api/directions/json', {
-      params: { origin: `${pLat},${pLng}`, destination: `${dLat},${dLng}`, mode: 'driving', key },
-      timeout: 4000,
-    });
-    const leg = resp.data?.status === 'OK' ? resp.data.routes?.[0]?.legs?.[0] : null;
-    if (!leg?.distance?.value) return null;
-    const v = { km: leg.distance.value / 1000, min: Math.max(1, Math.round((leg.duration?.value || 0) / 60)) };
-    if (roadCache.size > 500) roadCache.clear();
-    roadCache.set(ck, { at: Date.now(), v });
-    return v;
-  } catch { return null; }
-}
-
 async function tripDistance(body) {
   const { pickupLat, pickupLng, destinationLat, destinationLng } = body;
   if (pickupLat && pickupLng && destinationLat && destinationLng) {
     const straight = haversineKm(Number(pickupLat), Number(pickupLng), Number(destinationLat), Number(destinationLng));
-    const road = await googleRoad(pickupLat, pickupLng, destinationLat, destinationLng);
+    const road = await roadRoute({ lat: pickupLat, lng: pickupLng }, { lat: destinationLat, lng: destinationLng });
     // Une route ne peut pas être plus courte que la ligne droite.
     if (road && road.km >= straight * 0.95) return { km: road.km, min: Math.max(3, road.min), approx: false };
     const km = straight * ROAD_FACTOR;

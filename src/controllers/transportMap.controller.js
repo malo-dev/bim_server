@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { roadRoute } from '../services/roadRoute.service.js';
 
 // Position de l'utilisateur (lat/lng en query) : sert à chercher les adresses
 // AUTOUR DE LUI. Avant, tout était forcé sur Kinshasa — un passager à Bunia
@@ -126,6 +127,26 @@ export const placeDetails = async (req, res) => {
  * ligne droite avec une estimation — la carte reste utilisable.
  * window.updateChauffeurPosition(lat, lng) est conservé pour les anciennes
  * versions de l'app et le suivi des livraisons. */
+// ── Itinéraire par la route (tracé bleu de la carte) ───────────────────────
+// Appelé par la page de carte quand le service d'itinéraire de Google n'est
+// pas disponible dans le navigateur.
+export const getRoute = async (req, res) => {
+  try {
+    const q = req.query;
+    const route = await roadRoute({ lat: q.fromLat, lng: q.fromLng }, { lat: q.toLat, lng: q.toLng });
+    if (!route) return res.status(200).json({ data: null });
+    // Tracé allégé : inutile d'envoyer des milliers de points à un téléphone.
+    const step = Math.max(1, Math.ceil(route.points.length / 400));
+    const points = route.points.filter((_, i) => i % step === 0 || i === route.points.length - 1);
+    res.setHeader('Cache-Control', 'public, max-age=120');
+    return res.status(200).json({
+      data: { distanceKm: Math.round(route.km * 10) / 10, durationMin: route.min, points },
+    });
+  } catch (error) {
+    return res.status(500).json({ message: error.message });
+  }
+};
+
 export const renderTransportMap = (req, res) => {
   const apiKey = process.env.GOOGLE_MAPS_JS_API_KEY || '';
 
@@ -258,6 +279,23 @@ export const renderTransportMap = (req, res) => {
       post('route', { leg: leg.key, distanceKm: Math.round(km * 10) / 10, durationMin: Math.max(1, Math.round(km * 2.5)), approx: true });
     }
 
+    // Itinéraire calculé par notre serveur (Google ou OpenStreetMap) quand le
+    // service d'itinéraire de Google n'est pas disponible dans cette page.
+    function serverRoute(leg, seq) {
+      if (typeof fetch !== 'function') { straight(leg); return; }
+      var url = 'route?fromLat=' + leg.from.lat + '&fromLng=' + leg.from.lng + '&toLat=' + leg.to.lat + '&toLng=' + leg.to.lng;
+      fetch(url).then(function (r) { return r.json(); }).then(function (j) {
+        if (seq !== reqSeq) return; // réponse d'une demande dépassée
+        var d = j && j.data;
+        if (!d || !d.points || d.points.length < 2) { straight(leg); return; }
+        var path = [leg.from];
+        for (var i = 0; i < d.points.length; i++) path.push({ lat: d.points[i][0], lng: d.points[i][1] });
+        path.push(leg.to);
+        routeLine.setPath(path);
+        post('route', { leg: leg.key, distanceKm: d.distanceKm, durationMin: Math.max(1, d.durationMin) });
+      }).catch(function () { if (seq === reqSeq) straight(leg); });
+    }
+
     function drawRoute(leg) {
       if (!leg) { routeLine.setPath([]); lastRoute = { key: '', at: 0, from: null }; return; }
       var now = Date.now();
@@ -266,9 +304,9 @@ export const renderTransportMap = (req, res) => {
       // et seulement si le véhicule a vraiment avancé.
       if (same && lastRoute.from && (now - lastRoute.at < 15000 || distM(lastRoute.from, leg.from) < 60)) return;
       lastRoute = { key: leg.key, at: now, from: leg.from };
-      if (dirDenied) { straight(leg); return; }
       if (!same) routeLine.setPath([leg.from, leg.to]);
       var seq = ++reqSeq;
+      if (dirDenied) { serverRoute(leg, seq); return; }
       dirService.route({ origin: leg.from, destination: leg.to, travelMode: google.maps.TravelMode.DRIVING }, function (result, status) {
         if (seq !== reqSeq) return; // réponse d'une demande dépassée
         if (status === 'OK' && result.routes && result.routes[0]) {
@@ -277,7 +315,7 @@ export const renderTransportMap = (req, res) => {
           post('route', { leg: leg.key, distanceKm: Math.round(l.distance.value / 100) / 10, durationMin: Math.max(1, Math.round(l.duration.value / 60)) });
         } else {
           if (status === 'REQUEST_DENIED') dirDenied = true;
-          straight(leg);
+          serverRoute(leg, seq);
         }
       });
     }
@@ -505,7 +543,7 @@ export const renderTransportMap = (req, res) => {
         backgroundColor: DARK ? '#0F1A2E' : '#EEF2F8',
         styles: DARK ? DARK_STYLE : LIGHT_STYLE
       });
-      routeLine = new google.maps.Polyline({ map: map, strokeColor: DARK ? '#5B9BFF' : '#0062FF', strokeOpacity: 0.95, strokeWeight: 5, zIndex: 5 });
+      routeLine = new google.maps.Polyline({ map: map, strokeColor: DARK ? '#5B9BFF' : '#1A73E8', strokeOpacity: 1, strokeWeight: 6, zIndex: 5 });
       dirService = new google.maps.DirectionsService();
 
       map.addListener('dragstart', function () { userMoved = true; document.getElementById('recenter').style.display = 'flex'; });
