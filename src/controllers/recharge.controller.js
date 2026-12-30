@@ -423,7 +423,9 @@ export const recharge = async (req, res) => {
     });
 
   } catch (error) {
-    console.error("[recharge] Erreur :", error);
+    // Jamais l'erreur Axios entière dans les journaux : elle contient le jeton FlexPay.
+    const flexStatus = error?.response?.status;
+    console.error("[recharge] Erreur :", flexStatus ? `FlexPay HTTP ${flexStatus} — ${JSON.stringify(error.response?.data ?? "").slice(0, 300)}` : error?.message);
 
     if (rechargeRecord) {
       try { await rechargeRecord.update({ status: "failed" }); } catch (e) { console.error(e.message); }
@@ -446,8 +448,16 @@ export const recharge = async (req, res) => {
       } catch (e) { console.error(e.message); }
     }
 
-    if (!res.headersSent)
+    if (!res.headersSent) {
+      if (flexStatus === 401 || flexStatus === 403) {
+        // Jeton marchand refusé par FlexPay : à corriger côté serveur (FLEXPAY_TOKEN).
+        return res.status(502).json({ message: "Le service de paiement est momentanément indisponible. Réessayez plus tard.", code: "FLEXPAY_AUTH" });
+      }
+      if (flexStatus) {
+        return res.status(502).json({ message: "Le service de paiement n'a pas répondu correctement. Réessayez dans un instant.", code: "FLEXPAY_ERROR" });
+      }
       return res.status(500).json({ message: "Erreur serveur", error: error.message });
+    }
   }
 };
 
