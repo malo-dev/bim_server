@@ -26,10 +26,36 @@ const isTokenValid = (token) => {
   }
 };
 
-/* ─── FlexPay : Mobile Money ────────────────────────────────────────── */
+/* ─── FlexPay : adresses ────────────────────────────────────────────────
+   Paiement (Mobile Money ET carte) :
+     https://corporateapi.flexpay.cd/api/rest/v1/paymentService
+   Vérification d'une transaction :
+     https://apicheck.flexpaie.com/api/rest/v1/check/<orderNumber>
+   Les variables d'environnement restent prioritaires ; elles peuvent contenir
+   l'adresse complète ou seulement le domaine, avec ou sans « / » final. ── */
+const trimSlash = (u) => String(u || "").trim().replace(/\/+$/, "");
+
+const flexPayPaymentUrl = () => {
+  const raw = trimSlash(process.env.FLEXPAY_PAYMENT_URL || process.env.FLEXPAY_BASE_URL || "https://corporateapi.flexpay.cd");
+  return /\/paymentService$/i.test(raw) ? raw : `${raw.replace(/\/api\/rest\/v1$/i, "")}/api/rest/v1/paymentService`;
+};
+
+const flexPayCheckUrl = (orderNumber) => {
+  const raw = trimSlash(process.env.FLEXPAY_CHECK_URL || "https://apicheck.flexpaie.com");
+  const base = /\/check$/i.test(raw) ? raw : `${raw.replace(/\/api\/rest\/v1$/i, "")}/api/rest/v1/check`;
+  return `${base}/${encodeURIComponent(String(orderNumber))}`;
+};
+
+const flexPayHeaders = () => ({
+  "Content-Type":  "application/json",
+  "Authorization": `Bearer ${process.env.FLEXPAY_TOKEN}`,
+});
+const FLEXPAY_TIMEOUT_MS = 30_000;
+
+/* ─── FlexPay : Mobile Money (type 1) ───────────────────────────────── */
 const callFlexPayMobile = (phone, reference, amount, currency) =>
   axios.post(
-    `${process.env.FLEXPAY_BASE_URL}/api/rest/v1/paymentService`,
+    flexPayPaymentUrl(),
     {
       merchant:    process.env.FLEXPAY_MERCHANT,
       type:        "1",
@@ -39,44 +65,93 @@ const callFlexPayMobile = (phone, reference, amount, currency) =>
       currency,
       callbackUrl: process.env.FLEXPAY_CALLBACK_URL,
     },
-    {
-      headers: {
-        "Content-Type":  "application/json",
-        "Authorization": `Bearer ${process.env.FLEXPAY_TOKEN}`,
-      },
-    }
+    { headers: flexPayHeaders(), timeout: FLEXPAY_TIMEOUT_MS }
   ).then(r => r.data);
 
-/* ─── FlexPay : Vérification transaction ────────────────────────────── */
+/* ─── FlexPay : Vérification transaction ──────────────────────────────
+   Réponse : { code, message, transaction: { reference, orderNumber, status,
+   amount, currency, ... } } — code "1" + transaction null = introuvable. ── */
 const checkFlexPayTransaction = async (orderNumber) => {
-  const res = await axios.get(
-    `${process.env.FLEXPAY_CHECK_URL}/${orderNumber}`,
-    {
-      headers: { "Authorization": `Bearer ${process.env.FLEXPAY_TOKEN}` },
-    }
-  );
+  const res = await axios.get(flexPayCheckUrl(orderNumber), { headers: flexPayHeaders(), timeout: FLEXPAY_TIMEOUT_MS });
   return res.data;
 };
 
-/* ─── FlexPay : Carte bancaire (v1.1) ───────────────────────────────── */
+/* Paiement réellement confirmé par FlexPay pour CETTE recharge : la
+   transaction existe, est réussie (status "0") et porte notre référence. */
+const isFlexPayPaid = (checkData, reference) => {
+  const tx = checkData?.transaction;
+  if (String(checkData?.code ?? "") !== "0" || !tx) return false;
+  if (String(tx.status ?? "") !== "0") return false;
+  if (tx.reference && String(tx.reference) !== String(reference)) return false;
+  return true;
+};
+
+/* ─── FlexPay : Carte bancaire (type 2) ───────────────────────────────
+   Même adresse que le Mobile Money. La réponse contient l'adresse de la page
+   de paiement vers laquelle rediriger le client. Si une ancienne adresse
+   carte (FLEXPAY_CARD_URL) est encore configurée et que la nouvelle ne donne
+   pas de page de paiement, on retombe sur l'ancien format. ── */
+const cardRedirectUrl = (d) => d?.url || d?.redirectUrl || d?.paymentUrl || d?.payment_url || null;
+
 const callFlexPayCard = async (reference, amount, currency) => {
-  const base = process.env.FLEXPAY_CALLBACK_URL.replace("/callback", "");
-  return axios.post(
-    process.env.FLEXPAY_CARD_URL,
-    {
-      authorization: `Bearer ${process.env.FLEXPAY_TOKEN}`,
-      merchant:      process.env.FLEXPAY_MERCHANT,
-      reference:     String(reference),
-      amount:        String(amount),
-      currency,
-      description:   "Recharge compte BIM",
-      callback_url:  process.env.FLEXPAY_CALLBACK_URL,
-      approve_url:   `${base}/approved/${reference}`,
-      cancel_url:    `${base}/cancel/${reference}`,
-      decline_url:   `${base}/decline/${reference}`,
-    },
-    { headers: { "Content-Type": "application/json" } }
-  ).then(r => r.data);
+  const callback = String(process.env.FLEXPAY_CALLBACK_URL || "");
+  const base = callback.replace(/\/callback\/?$/, "");
+  const urls = {
+    approve: `${base}/approved/${reference}`,
+    cancel:  `${base}/cancel/${reference}`,
+    decline: `${base}/decline/${reference}`,
+  };
+
+  let data = null;
+  let firstError = null;
+  try {
+    data = await axios.post(
+      flexPayPaymentUrl(),
+      {
+        merchant:    process.env.FLEXPAY_MERCHANT,
+        type:        "2",
+        reference:   String(reference),
+        amount:      String(amount),
+        currency,
+        description: "Recharge compte BIM",
+        callbackUrl: callback,
+        approveUrl:  urls.approve,
+        cancelUrl:   urls.cancel,
+        declineUrl:  urls.decline,
+      },
+      { headers: flexPayHeaders(), timeout: FLEXPAY_TIMEOUT_MS }
+    ).then(r => r.data);
+  } catch (e) {
+    firstError = e;
+    console.error("[recharge] FlexPay carte (paymentService) :", e.response?.status ?? "", e.message);
+  }
+  if (String(data?.code) === "0" && cardRedirectUrl(data)) return { ...data, url: cardRedirectUrl(data) };
+
+  const legacy = trimSlash(process.env.FLEXPAY_CARD_URL);
+  if (legacy && legacy !== flexPayPaymentUrl()) {
+    const old = await axios.post(
+      legacy,
+      {
+        authorization: `Bearer ${process.env.FLEXPAY_TOKEN}`,
+        merchant:      process.env.FLEXPAY_MERCHANT,
+        reference:     String(reference),
+        amount:        String(amount),
+        currency,
+        description:   "Recharge compte BIM",
+        callback_url:  callback,
+        approve_url:   urls.approve,
+        cancel_url:    urls.cancel,
+        decline_url:   urls.decline,
+      },
+      { headers: { "Content-Type": "application/json" }, timeout: FLEXPAY_TIMEOUT_MS }
+    ).then(r => r.data);
+    return { ...old, url: cardRedirectUrl(old) };
+  }
+
+  if (!data && firstError) throw firstError;
+  // Réponse acceptée mais sans page de paiement : on le signale comme un échec.
+  if (String(data?.code) === "0") return { ...data, code: "1", message: data?.message || "FlexPay n'a pas renvoyé de page de paiement" };
+  return data;
 };
 
 /* ─── Logique commune de crédit BIM ─────────────────────────────────── */
@@ -306,6 +381,8 @@ export const recharge = async (req, res) => {
         });
       }
 
+      if (cardData.orderNumber) await rechargeRecord.update({ orderNumber: cardData.orderNumber });
+
       return res.status(200).json({
         message:     "Redirection vers la page de paiement",
         redirectUrl: cardData.url,
@@ -381,7 +458,8 @@ export const recharge = async (req, res) => {
    ════════════════════════════════════════════════════════════════════════ */
 export const flexpayCallback = async (req, res) => {
   try {
-    const { code, reference } = req.body;
+    const { code, reference } = req.body || {};
+    if (!reference) return res.status(200).json({ message: "Callback ignoré — référence absente" });
 
     console.log("📩 [flexpayCallback] Body reçu :", JSON.stringify(req.body, null, 2));
 
@@ -403,10 +481,35 @@ export const flexpayCallback = async (req, res) => {
         lock: lockTx.LOCK.UPDATE,
       });
 
-      if (!rechargeRecord || rechargeRecord.status !== "pending") {
+      const announcesSuccess = String(code) === "0";
+      /* Un succès peut arriver après que la recharge a été marquée « failed »
+         (expirée au bout de 10 min, fenêtre fermée…) : l'argent a quand même
+         été débité, on doit pouvoir la créditer. Jamais deux fois : « success »
+         reste définitif. */
+      const open = rechargeRecord && (rechargeRecord.status === "pending" || (announcesSuccess && rechargeRecord.status === "failed"));
+      if (!open) {
         await lockTx.commit();
         console.log("⚠️  [flexpayCallback] Transaction non trouvée ou déjà traitée — ref:", reference);
         return res.status(200).json({ message: "Transaction non trouvée ou déjà traitée" });
+      }
+
+      /* Cette route est publique (FlexPay l'appelle sans jeton) : son contenu
+         seul ne prouve rien. Avant de créditer, on demande à FlexPay si le
+         paiement est réellement réussi pour cette référence. */
+      if (announcesSuccess) {
+        const orderRef = rechargeRecord.orderNumber || req.body.orderNumber;
+        let paid = false;
+        try {
+          if (orderRef) paid = isFlexPayPaid(await checkFlexPayTransaction(orderRef), reference);
+        } catch (e) {
+          console.error("[flexpayCallback] Vérification FlexPay impossible :", e.message);
+        }
+        if (!paid) {
+          await lockTx.commit();
+          console.log(`⏳ [flexpayCallback] Succès annoncé mais non confirmé par FlexPay — ref: ${reference}`);
+          return res.status(200).json({ message: "Callback reçu — paiement non confirmé par FlexPay" });
+        }
+        if (!rechargeRecord.orderNumber && orderRef) await rechargeRecord.update({ orderNumber: orderRef }, { transaction: lockTx });
       }
 
       /* ── Callback dit annulation/échec (user a appuyé Annuler sur son tel) ── */
@@ -567,12 +670,17 @@ export const verifyPayment = async (req, res) => {
       return res.status(200).json({ message: "Transaction déjà créditée", status: "already_done", solde: existingUser?.soldNumber });
     }
 
-    if (rechargeRecord.status === "failed") {
+    const orderRef = rechargeRecord.orderNumber;
+    const ageMs = Date.now() - new Date(rechargeRecord.createdAt).getTime();
+
+    /* Recharge marquée « failed » : on redemande quand même à FlexPay pendant
+       24 h, au cas où le paiement aurait abouti après coup (client débité). */
+    if (rechargeRecord.status === "failed" && (!orderRef || ageMs > 24 * 60 * 60 * 1000)) {
       emitToUser(rechargeRecord.id, "recharge:cancelled", { reference });
       return res.status(200).json({ message: "Transaction annulée", status: "cancelled" });
     }
+    const wasFailed = rechargeRecord.status === "failed";
 
-    const orderRef = rechargeRecord.orderNumber;
     if (!orderRef) {
       return res.status(200).json({ message: "orderNumber manquant, vérification impossible", status: "pending" });
     }
@@ -591,25 +699,47 @@ export const verifyPayment = async (req, res) => {
 
     console.log("[verifyPayment] outerCode =", outerCode, "| txStatus =", txStatus);
 
-    /* FlexPay signale une erreur au niveau de l'appel (transaction introuvable, annulée côté opérateur, etc.) */
-    if (outerCode !== "0") {
-      await rechargeRecord.update({ status: "failed" });
-      emitToUser(rechargeRecord.id, "recharge:cancelled", { reference });
-      return res.status(200).json({ message: "Paiement annulé ou refusé", status: "cancelled", data: checkData });
+    const expired = ageMs > 10 * 60 * 1000;
+    const stillWaiting = () => {
+      if (wasFailed) {
+        emitToUser(rechargeRecord.id, "recharge:cancelled", { reference });
+        return res.status(200).json({ message: "Transaction annulée", status: "cancelled", data: checkData });
+      }
+      return null;
+    };
+
+    /* code ≠ 0 : FlexPay ne connaît pas (encore) la transaction. Ce n'est pas un
+       refus : on attend, et on n'abandonne qu'après 10 minutes. */
+    if (outerCode !== "0" || !checkData?.transaction) {
+      const done = stillWaiting();
+      if (done) return done;
+      if (expired) {
+        await rechargeRecord.update({ status: "failed" });
+        emitToUser(rechargeRecord.id, "recharge:cancelled", { reference });
+        return res.status(200).json({ message: "Transaction expirée (10 min)", status: "cancelled", data: checkData });
+      }
+      return res.status(200).json({ message: "Paiement pas encore confirmé", status: "pending", data: checkData });
+    }
+
+    /* La transaction renvoyée doit être celle de cette recharge. */
+    if (checkData.transaction.reference && String(checkData.transaction.reference) !== String(reference)) {
+      console.error("[verifyPayment] Référence FlexPay différente :", checkData.transaction.reference, "≠", reference);
+      return res.status(200).json({ message: "Paiement pas encore confirmé", status: wasFailed ? "cancelled" : "pending" });
     }
 
     /* txStatus (doc FlexPay) : "0" = succès ; "1" = transaction non aboutie (échec confirmé) ;
        absent/vide = pas encore de statut côté FlexPay → toujours en attente du push opérateur */
     if (txStatus === "1") {
-      await rechargeRecord.update({ status: "failed" });
+      if (!wasFailed) await rechargeRecord.update({ status: "failed" });
       emitToUser(rechargeRecord.id, "recharge:cancelled", { reference });
       return res.status(200).json({ message: "Paiement refusé par l'opérateur", status: "cancelled", data: checkData });
     }
 
     /* Paiement encore en attente chez l'opérateur — on expire après 10 min */
     if (txStatus !== "0") {
-      const ageMs = Date.now() - new Date(rechargeRecord.createdAt).getTime();
-      if (ageMs > 10 * 60 * 1000) {
+      const done = stillWaiting();
+      if (done) return done;
+      if (expired) {
         await rechargeRecord.update({ status: "failed" });
         emitToUser(rechargeRecord.id, "recharge:cancelled", { reference });
         return res.status(200).json({ message: "Transaction expirée (10 min)", status: "cancelled", data: checkData });
@@ -629,7 +759,7 @@ export const verifyPayment = async (req, res) => {
         transaction: verifyLockTx,
         lock: verifyLockTx.LOCK.UPDATE,
       });
-      if (!lockedRecord || lockedRecord.status !== "pending") {
+      if (!lockedRecord || lockedRecord.status === "success") {
         await verifyLockTx.commit();
         const existingUser = await User.findByPk(rechargeRecord.id);
         return res.status(200).json({ message: "Transaction déjà traitée", status: "already_done", solde: existingUser?.soldNumber });
